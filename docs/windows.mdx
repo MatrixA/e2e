@@ -186,6 +186,23 @@ await desktop.locator('type=Edit name~="file name"').fill('hello.txt');
 | `attach` | off | Drive an app that is already running instead of launching it: `true`, `{ pid }`, or `{ app }`. See [Attach to a running app](#attach-to-a-running-app) |
 | `cdp` | off | `{ port, page }`: read and type into a Chromium page over its DevTools endpoint when UI Automation reports nothing for the window. See [Chromium content over CDP](#chromium-content-over-cdp) |
 
+## Video
+
+`e2e run --video on` (or `video: 'on'` on a target) makes the engine record the
+attempt: Cua Driver grabs the window's PNG at `fps` (default 4) and ffmpeg
+encodes the frames into `<output>/results/<test>/video/recording-N.mp4`, which
+the HTML reporter embeds next to the steps.
+
+ffmpeg is the one external dependency and stays optional:
+
+```ts
+targets: [{ engine: cua({ video: { fps: 4, ffmpegPath: 'C:/tools/ffmpeg.exe' } }), app: { bundleId: 'notepad.exe' } }];
+```
+
+`ffmpegPath`, else `CUA_FFMPEG_PATH`, else `ffmpeg` on `PATH`. Without a working
+ffmpeg the attempt records no video and the test still passes; the attempt's
+environment says why (`video: … unavailable`).
+
 ## What differs from the web
 
 - One worker per machine. A desktop has one pointer and one keyboard.

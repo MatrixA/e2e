@@ -30,6 +30,7 @@ import {
   type OperationContext,
   type PointerAction,
   type SemanticNode,
+  type VideoSegment,
   type ViewportPoint,
 } from 'e2e/engine';
 import { structured, type ClientFactory, type DriverClient, type DriverImage } from './client.ts';
@@ -39,6 +40,7 @@ import { chord, driverKey } from './keys.ts';
 import { centreOf, project, projectDom, ROOT_ID, type DriverElement, type NodeEntry, type Projection } from './nodes.ts';
 import type { AttachTarget, ResolvedOptions } from './options.ts';
 import { matchSelector } from './selector.ts';
+import { createFrameSink, disposeFrameSink, encodeFrames, resolveFfmpeg, type FrameSink } from './video.ts';
 
 /** One top-level window as `list_windows` reports it. */
 export interface WindowInfo {
@@ -88,6 +90,8 @@ export class CuaSurface {
   private attempt: EngineAttemptContext | undefined;
   private screenshots = 0;
   private launched: Launched | undefined;
+  /** The recording the runner started for this attempt, if any. */
+  private video: { readonly startedAt: string; readonly sink: FrameSink; readonly output: string; timer: NodeJS.Timeout | undefined; inFlight: Promise<void> | undefined; stopped: boolean } | undefined;
   /** The Chromium page channel, once `cdp` is configured and connects. */
   private cdp: CdpSession | undefined;
   private cdpTried = false;
@@ -100,6 +104,7 @@ export class CuaSurface {
     private readonly factory: ClientFactory,
     private readonly platform: NodeJS.Platform = process.platform,
     private readonly connectCdp: (port: number, page: string | RegExp | undefined, signal: AbortSignal | undefined) => Promise<CdpSession> = CdpSession.connect,
+    private readonly encodeVideo: typeof encodeFrames = encodeFrames,
   ) {}
 
   // ---- lifecycle -------------------------------------------------------
@@ -128,12 +133,14 @@ export class CuaSurface {
   }
 
   async endAttempt(context: EngineCleanupContext): Promise<void> {
+    await this.stopVideo(context).catch(() => undefined);
     await this.quit(context);
     this.attempt = undefined;
     this.latest = undefined;
   }
 
   async dispose(context: EngineCleanupContext): Promise<void> {
+    await this.stopVideo(context).catch(() => undefined);
     await this.quit(context).catch(() => undefined);
     this.cdp?.close();
     this.cdp = undefined;
@@ -165,6 +172,77 @@ export class CuaSurface {
   async locate(expression: LocatorExpression, operation: OperationContext): Promise<readonly SemanticNode[]> {
     const snapshot = await this.snapshot(operation);
     return resolveExpression(expression, snapshot.projection.root.children ?? [], { selector: matchSelector });
+  }
+
+  // ---- video -----------------------------------------------------------
+
+  /** `--video on`: start grabbing window frames for this attempt. */
+  async startVideo(operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<void> {
+    if (this.video !== undefined) return;
+    const attempt = this.attempt;
+    if (attempt === undefined) throw invalidState('a video outside an attempt');
+    const directory = path.join(attempt.artifactsDir, 'video');
+    mkdirSync(directory, { recursive: true });
+    const sink = createFrameSink(attempt.attemptId);
+    const output = path.join(directory, `recording-${String(this.screenshots + 1)}.mp4`);
+    this.video = { startedAt: new Date().toISOString(), sink, output, timer: undefined, inFlight: undefined, stopped: false };
+    const interval = Math.max(1, Math.round(1000 / this.options.video.fps));
+    this.video.timer = setInterval(() => {
+      void this.captureVideoFrame(operation);
+    }, interval);
+    this.video.timer.unref?.();
+    await this.captureVideoFrame(operation);
+  }
+
+  /** `--video on`: stop grabbing, encode with ffmpeg, and name the file the report links. */
+  async stopVideo(operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<readonly VideoSegment[]> {
+    const video = this.video;
+    if (video === undefined) return [];
+    this.video = undefined;
+    video.stopped = true;
+    if (video.timer !== undefined) clearInterval(video.timer);
+    await video.inFlight?.catch(() => undefined);
+    if (video.sink.count === 0) await this.grabVideoFrame(video.sink, operation);
+    const attempt = this.attempt;
+    const ok = await this.encodeVideo(
+      video.sink,
+      this.options.video.fps,
+      video.output,
+      resolveFfmpeg(this.options.video.ffmpegPath),
+      (note) => attempt?.environment({ video: note }),
+      operation.signal,
+    );
+    disposeFrameSink(video.sink);
+    if (!ok || attempt === undefined) return [];
+    const relative = path.relative(attempt.artifactsDir, video.output).split(path.sep).join('/');
+    return [{ path: relative, startedAt: video.startedAt }];
+  }
+
+  /** One frame of the recording; a frame missed while the window is busy is not a failure. */
+  private async captureVideoFrame(operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<void> {
+    const video = this.video;
+    if (video === undefined || video.stopped || video.inFlight !== undefined) return;
+    const frame = this.grabVideoFrame(video.sink, operation);
+    video.inFlight = frame;
+    try {
+      await frame;
+    } finally {
+      if (video.inFlight === frame) video.inFlight = undefined;
+    }
+  }
+
+  /** Grabs one PNG of the window into the sink; a busy or closing window just yields no frame. */
+  private async grabVideoFrame(sink: FrameSink, operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<void> {
+    try {
+      const { pid, windowId } = await this.target(operation);
+      const result = await this.call('get_window_state', { pid, window_id: windowId, include_accessibility_tree: false, include_screenshot: true, max_image_dimension: 0 }, operation, false);
+      const png = pngOf(result.images);
+      if (png === undefined) return;
+      sink.count += 1;
+      writeFileSync(path.join(sink.directory, `frame-${String(sink.count).padStart(6, '0')}.png`), png);
+    } catch {
+      // the window may be closing or busy; the recording continues
+    }
   }
 
   async screenshot(label: string | undefined, operation: OperationContext): Promise<string> {
@@ -418,7 +496,7 @@ export class CuaSurface {
    * dialog the app opens (Save As, a message box) is what the test sees and
    * acts on, and the main window again once it closes.
    */
-  private async target(operation: OperationContext): Promise<{ pid: number; windowId: number }> {
+  private async target(operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<{ pid: number; windowId: number }> {
     const launched = this.launched;
     if (launched === undefined) throw invalidState('the app is not open: call app.open() first');
     const windows = await this.listWindows({ pid: launched.pid }, operation);
@@ -431,7 +509,7 @@ export class CuaSurface {
     return { pid: launched.pid, windowId: front.windowId };
   }
 
-  private async listWindows(filter: { readonly pid?: number; readonly app?: string }, operation: OperationContext): Promise<WindowInfo[]> {
+  private async listWindows(filter: { readonly pid?: number; readonly app?: string }, operation: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<WindowInfo[]> {
     const result = await this.call('list_windows', { ...filter }, operation, false);
     const windows = structured(result).windows;
     return Array.isArray(windows) ? windows.flatMap(windowOf) : [];

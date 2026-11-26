@@ -45,6 +45,23 @@ export interface CdpTargetOptions {
   readonly page: string | RegExp | undefined;
 }
 
+/**
+ * How the engine records video for `--video on`. Frames come from Cua Driver;
+ * ffmpeg encodes them, so an install without ffmpeg simply records no video.
+ */
+export interface VideoOptions {
+  /** Frames per second to capture. Default 4. */
+  readonly fps?: number;
+  /** ffmpeg to run: a path, else `CUA_FFMPEG_PATH`, else `ffmpeg` on PATH. */
+  readonly ffmpegPath?: string;
+}
+
+/** The resolved video options. */
+export interface VideoTargetOptions {
+  readonly fps: number;
+  readonly ffmpegPath: string | undefined;
+}
+
 export interface CuaOptions {
   /**
    * Which of the app's windows the attempt drives, by title: a string the
@@ -84,6 +101,8 @@ export interface CuaOptions {
    * Page nodes then answer `tap`, `fill`, `clear`, `focus`, and `press`.
    */
   readonly cdp?: CdpOptions;
+  /** Video capture for `--video on`: frame rate and the ffmpeg to encode with. */
+  readonly video?: VideoOptions;
 }
 
 /** The options with defaults applied. */
@@ -95,12 +114,13 @@ export interface ResolvedOptions {
   readonly startMinimized: boolean;
   readonly attach: AttachTarget | undefined;
   readonly cdp: CdpTargetOptions | undefined;
+  readonly video: VideoTargetOptions;
 }
 
 /** Checks and completes the options; `INVALID_CONFIG` for a wrong one. */
 export function resolveOptions(options: CuaOptions | undefined): ResolvedOptions {
   const given: CuaOptions = options ?? {};
-  rejectUnknownKeys('cua() options', given, ['window', 'delivery', 'maxElements', 'launchTimeoutMs', 'startMinimized', 'attach', 'cdp']);
+  rejectUnknownKeys('cua() options', given, ['window', 'delivery', 'maxElements', 'launchTimeoutMs', 'startMinimized', 'attach', 'cdp', 'video']);
   if (given.window !== undefined && typeof given.window !== 'string' && !(given.window instanceof RegExp)) {
     throw new ConfigurationError('INVALID_CONFIG', 'cua() window must be a string the title contains or a RegExp');
   }
@@ -115,6 +135,7 @@ export function resolveOptions(options: CuaOptions | undefined): ResolvedOptions
     startMinimized: booleanOption('startMinimized', given.startMinimized),
     attach: attachOption(given.attach),
     cdp: cdpOption(given.cdp),
+    video: videoOption(given.video),
   };
 }
 
@@ -149,6 +170,21 @@ function cdpOption(value: CdpOptions | undefined): CdpTargetOptions | undefined 
     throw new ConfigurationError('INVALID_CONFIG', 'cua() cdp.page must be a string the title or URL contains, or a RegExp');
   }
   return { port, page: value.page };
+}
+
+/** `{ fps?: number, ffmpegPath?: string }`. */
+function videoOption(value: VideoOptions | undefined): VideoTargetOptions {
+  const given: VideoOptions = value ?? {};
+  if (typeof given !== 'object' || given === null || Array.isArray(given)) {
+    throw new ConfigurationError('INVALID_CONFIG', 'cua() video must be { fps?: number, ffmpegPath?: string }');
+  }
+  rejectUnknownKeys('cua() video', given, ['fps', 'ffmpegPath']);
+  const fps = given.fps ?? 4;
+  if (!Number.isFinite(fps) || fps <= 0 || fps > 30) throw new ConfigurationError('INVALID_CONFIG', 'cua() video.fps must be between 0 and 30');
+  if (given.ffmpegPath !== undefined && (typeof given.ffmpegPath !== 'string' || given.ffmpegPath.trim() === '')) {
+    throw new ConfigurationError('INVALID_CONFIG', 'cua() video.ffmpegPath must be a non-empty path');
+  }
+  return { fps, ffmpegPath: given.ffmpegPath };
 }
 
 function booleanOption(name: string, value: boolean | undefined): boolean {

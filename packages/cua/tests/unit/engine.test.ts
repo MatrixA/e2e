@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { type EngineAppInfo, type EngineHandle, type LocatorExpression, type OperationContext } from 'e2e/engine';
 import { buildEngine } from '../../src/engine.ts';
@@ -15,11 +16,12 @@ async function open(
   platform: NodeJS.Platform = 'win32',
   prepare?: (driver: FakeDriver) => void,
   connectCdp?: (port: number, page: string | RegExp | undefined, signal: AbortSignal | undefined) => Promise<never>,
+  encodeVideo?: (sink: { readonly directory: string; count: number }, fps: number, output: string, ffmpeg: string, note: (message: string) => void, signal: AbortSignal | undefined) => Promise<boolean>,
 ) {
   const driver = new FakeDriver();
   driver.windows.push(notepad());
   prepare?.(driver);
-  const surface = new CuaSurface(resolveOptions({ launchTimeoutMs: 1_000, ...options }), () => driver, platform, connectCdp);
+  const surface = new CuaSurface(resolveOptions({ launchTimeoutMs: 1_000, ...options }), () => driver, platform, connectCdp, encodeVideo as never);
   const engine = buildEngine(surface);
   await engine.init!({
     runId: 'r',
@@ -247,6 +249,32 @@ describe('cua engine', () => {
     const button = await one(engine, role('button', 'Send'));
     await engine.perform!(button.ref, { kind: 'tap' }, operation());
     expect(page.clicks).toEqual([[370, 320]]);
+  });
+
+  it('records window frames and names the video file the report links', async () => {
+    const calls: { fps: number; frames: number; output: string }[] = [];
+    const encode = async (sink: { readonly directory: string; count: number }, fps: number, output: string): Promise<boolean> => {
+      calls.push({ fps, frames: sink.count, output });
+      writeFileSync(output, 'fake-mp4');
+      return true;
+    };
+    const { engine } = await open({ video: { fps: 20 } }, undefined, undefined, undefined, undefined, encode);
+    await engine.artifacts!.startVideo!(operation());
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const segments = await engine.artifacts!.stopVideo!(operation());
+    expect(segments).toHaveLength(1);
+    expect(segments[0]).toMatchObject({ path: 'video/recording-1.mp4' });
+    expect(Number.isNaN(Date.parse(segments[0]!.startedAt))).toBe(false);
+    expect(calls[0]!.fps).toBe(20);
+    expect(calls[0]!.frames).toBeGreaterThan(0);
+  });
+
+  it('records no video, and never fails the test, when the encoder cannot write one', async () => {
+    const { engine } = await open({ video: { fps: 20 } }, undefined, undefined, undefined, undefined, async () => false);
+    await engine.artifacts!.startVideo!(operation());
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect(engine.artifacts!.stopVideo!(operation())).resolves.toEqual([]);
+    await expect(engine.artifacts!.stopVideo!(operation())).resolves.toEqual([]);
   });
 
   it('fails the attach when the app is not running', async () => {

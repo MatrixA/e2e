@@ -74,6 +74,8 @@ export function buildEngine(surface: CuaSurface): EngineHandle {
     },
     artifacts: {
       screenshot: (label, operation) => surface.screenshot(label, operation),
+      startVideo: (operation) => surface.startVideo(operation),
+      stopVideo: (operation) => surface.stopVideo(operation),
     },
     fixtures: {
       desktop: (context) => createDesktopFixture(surface, context),

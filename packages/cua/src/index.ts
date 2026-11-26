@@ -10,7 +10,7 @@ import { cua } from './engine.ts';
 
 export { cua };
 export default cua;
-export type { AttachOption, AttachTarget, CdpOptions, CdpTargetOptions, CuaOptions, Delivery } from './options.ts';
+export type { AttachOption, AttachTarget, CdpOptions, CdpTargetOptions, CuaOptions, Delivery, VideoOptions, VideoTargetOptions } from './options.ts';
 export type { Desktop, DesktopWindow } from './desktop.ts';
 
 /** `test` with the `desktop` fixture typed; the same runtime `test` as `e2e`'s. */
