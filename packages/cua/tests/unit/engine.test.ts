@@ -4,14 +4,23 @@ import { buildEngine } from '../../src/engine.ts';
 import { resolveOptions, type CuaOptions } from '../../src/options.ts';
 import { CuaSurface, launchTarget, pngSize } from '../../src/surface.ts';
 import { FakeDriver, fakePng, notepad } from '../helpers/fake-driver.ts';
+import type { DomNode } from '../../src/cdp.ts';
 
 const operation = (): OperationContext => ({ signal: new AbortController().signal, timeoutMs: 5_000, runId: 'r', attemptId: 'a', origin: 'test' });
 const cleanup = () => ({ signal: new AbortController().signal, timeoutMs: 5_000 });
 
-async function open(options: CuaOptions = {}, app: EngineAppInfo = { bundleId: 'notepad.exe' }, platform: NodeJS.Platform = 'win32') {
+async function open(
+  options: CuaOptions = {},
+  app: EngineAppInfo = { bundleId: 'notepad.exe' },
+  platform: NodeJS.Platform = 'win32',
+  prepare?: (driver: FakeDriver) => void,
+  connectCdp?: (port: number, page: string | RegExp | undefined, signal: AbortSignal | undefined) => Promise<never>,
+) {
   const driver = new FakeDriver();
   driver.windows.push(notepad());
-  const engine = buildEngine(new CuaSurface(resolveOptions({ launchTimeoutMs: 1_000, ...options }), () => driver, platform));
+  prepare?.(driver);
+  const surface = new CuaSurface(resolveOptions({ launchTimeoutMs: 1_000, ...options }), () => driver, platform, connectCdp);
+  const engine = buildEngine(surface);
   await engine.init!({
     runId: 'r',
     targetName: 'notepad',
@@ -163,6 +172,86 @@ describe('cua engine', () => {
   it('fails the launch when no matching window appears', async () => {
     await expect(open({ window: /Nope/, launchTimeoutMs: 300 })).rejects.toThrow(/showed no window matching/);
   });
+
+  it('attaches to a running app instead of launching it, and leaves it running', async () => {
+    const { driver, engine } = await open({ attach: true }, { bundleId: 'notepad.exe' }, 'win32', (scripted) => {
+      scripted.running = true;
+    });
+    expect(driver.of('launch_app')).toHaveLength(0);
+    expect(driver.of('list_windows').length).toBeGreaterThan(0);
+    const snapshot = await engine.observe!(operation(), { pixels: true });
+    expect(snapshot.location).toBe('app://Notepad/Untitled%20-%20Notepad');
+    expect(snapshot.viewport).toEqual({ width: 800, height: 600 });
+
+    const editor = await one(engine, { kind: 'query', query: { kind: 'testId', value: { kind: 'string', value: 'RichEditBox', exact: true } } });
+    await engine.perform!(editor.ref, { kind: 'fill', value: 'typed', sensitive: false }, operation());
+    expect(driver.of('set_value').at(-1)?.args).toMatchObject({ element_token: editor.ref.id, value: 'typed' });
+
+    await engine.endAttempt!(cleanup());
+    expect(driver.of('kill_app')).toHaveLength(0);
+    expect(driver.running).toBe(true);
+  });
+
+  it('attaches by pid and by window title', async () => {
+    const byPid = await open({ attach: { pid: 4242 }, window: 'Untitled' }, { bundleId: 'notepad.exe' }, 'win32', (scripted) => {
+      scripted.running = true;
+    });
+    expect(byPid.driver.of('list_windows').every((call) => call.args.pid === 4242)).toBe(true);
+    expect((await byPid.engine.observe!(operation())).location).toBe('app://Notepad/Untitled%20-%20Notepad');
+
+    const byTitle = await open({ attach: true, window: /Untitled/ }, { bundleId: 'Paint' }, 'win32', (scripted) => {
+      scripted.running = true;
+    });
+    expect((await byTitle.engine.observe!(operation())).location).toBe('app://Notepad/Untitled%20-%20Notepad');
+  });
+
+  it('measures rects in the window screenshot, not in desktop coordinates', async () => {
+    const { driver, engine } = await open();
+    const shifted = notepad();
+    shifted.elements = shifted.elements.map((element) => ({
+      ...element,
+      frame: { x: element.frame!.x + 700, y: element.frame!.y + 400, w: element.frame!.w, h: element.frame!.h },
+      ...(element.frame === undefined ? {} : { screenshot_frame: element.frame }),
+    }));
+    driver.windows.length = 0;
+    driver.windows.push(shifted);
+    const save = await one(engine, role('button', 'Save'));
+    expect(save.rect).toEqual({ x: 700, y: 560, width: 80, height: 30 });
+    expect(save.states?.hidden).toBeUndefined();
+  });
+
+  it('reads a Chromium page over CDP when UIA reports no controls, and fills it', async () => {
+    const page = new FakePage();
+    const { driver, engine } = await open({ cdp: { port: 9222 } }, { bundleId: 'notepad.exe' }, 'win32', (scripted) => {
+      scripted.windows.length = 0;
+      scripted.windows.push({ ...notepad(), elements: [], markdown: '' });
+    }, async () => page as never);
+    const box = await one(engine, role('textbox'));
+    expect(box.name).toBe('现在帮你做什么');
+    await engine.perform!(box.ref, { kind: 'fill', value: 'hello', sensitive: false }, operation());
+    expect(page.fills).toEqual([[0, 'hello']]);
+    const after = await one(engine, role('textbox'));
+    expect(after.value).toBe('hello');
+    await engine.endAttempt!(cleanup());
+    expect(page.closed).toBe(0);
+    await engine.dispose!(cleanup());
+    expect(page.closed).toBe(1);
+  });
+
+  it('taps a page node at its rect centre', async () => {
+    const page = new FakePage();
+    const { engine } = await open({ cdp: { port: 9222 } }, { bundleId: 'notepad.exe' }, 'win32', (scripted) => {
+      scripted.windows.length = 0;
+      scripted.windows.push({ ...notepad(), elements: [], markdown: '' });
+    }, async () => page as never);
+    const button = await one(engine, role('button', 'Send'));
+    await engine.perform!(button.ref, { kind: 'tap' }, operation());
+    expect(page.clicks).toEqual([[370, 320]]);
+  });
+
+  it('fails the attach when the app is not running', async () => {
+    await expect(open({ attach: true, launchTimeoutMs: 300 })).rejects.toThrow(/to attach to within 300 ms/);
+  });
 });
 
 describe('config', () => {
@@ -177,6 +266,19 @@ describe('config', () => {
     expect(() => resolveOptions({ delivery: 'sideways' as never })).toThrow(/delivery/);
     expect(() => resolveOptions({ colour: 1 } as never)).toThrow(/colour/);
     expect(() => resolveOptions({ maxElements: 0 })).toThrow(/maxElements/);
+    expect(() => resolveOptions({ startMinimized: 'yes' as never })).toThrow(/startMinimized/);
+    expect(() => resolveOptions({ attach: { pid: 0 } })).toThrow(/attach.pid/);
+    expect(() => resolveOptions({ attach: { app: '  ' } })).toThrow(/attach.app/);
+    expect(() => resolveOptions({ attach: { pid: 1, wibble: true } as never })).toThrow(/wibble/);
+  });
+
+  it('resolves launch and attach options', () => {
+    expect(resolveOptions(undefined)).toMatchObject({ startMinimized: false, attach: undefined });
+    expect(resolveOptions({ startMinimized: true }).startMinimized).toBe(true);
+    expect(resolveOptions({ attach: false }).attach).toBeUndefined();
+    expect(resolveOptions({ attach: true }).attach).toEqual({ pid: undefined, app: undefined });
+    expect(resolveOptions({ attach: { pid: 12 } }).attach).toEqual({ pid: 12, app: undefined });
+    expect(resolveOptions({ attach: { app: 'notepad' } }).attach).toEqual({ pid: undefined, app: 'notepad' });
   });
 
   it('launches packaged apps by AUMID, executables by path, others by name', () => {
@@ -191,3 +293,40 @@ describe('config', () => {
     expect(pngSize(new Uint8Array(4))).toBeUndefined();
   });
 });
+
+/** A scripted Chromium page: the DOM snapshot the engine reads over CDP. */
+class FakePage {
+  readonly fills: [number, string][] = [];
+  readonly clicks: [number, number][] = [];
+  closed = 0;
+  nodes: DomNode[] = [
+    { index: 0, role: 'textbox', name: '现在帮你做什么', testId: undefined, value: undefined, checked: undefined, disabled: false, rect: { x: 100, y: 300, width: 800, height: 40 } },
+    { index: 1, role: 'button', name: 'Send', testId: undefined, value: undefined, checked: undefined, disabled: false, rect: { x: 350, y: 300, width: 40, height: 40 } },
+  ];
+
+  async snapshot(): Promise<DomNode[]> {
+    return this.nodes;
+  }
+
+  async focus(): Promise<boolean> {
+    return true;
+  }
+
+  async setValue(index: number, value: string): Promise<boolean> {
+    this.fills.push([index, value]);
+    this.nodes = this.nodes.map((node) => (node.index === index ? { ...node, value } : node));
+    return true;
+  }
+
+  async clickAt(x: number, y: number): Promise<void> {
+    this.clicks.push([x, y]);
+  }
+
+  async insertText(): Promise<void> {}
+
+  async pressKey(): Promise<void> {}
+
+  close(): void {
+    this.closed += 1;
+  }
+}

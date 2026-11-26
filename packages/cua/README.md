@@ -40,6 +40,10 @@ pnpm install
 pnpm build
 pnpm --filter @e2e-dev/cua smoke        # two tests against a WinForms window (smoke/form.ps1)
 pnpm --filter @e2e-dev/cua smoke:dump   # writes smoke/dump.json: what Cua Driver reports on this machine
+
+# Drive a window that is already open instead of launching one:
+powershell -NoProfile -ExecutionPolicy Bypass -File packages/cua/smoke/start-form.ps1
+pnpm --filter @e2e-dev/cua smoke:attach
 ```
 
 `smoke:dump` launches and then closes the WinForms window and Calculator. Close

@@ -33,26 +33,32 @@ import {
   type ViewportPoint,
 } from 'e2e/engine';
 import { structured, type ClientFactory, type DriverClient, type DriverImage } from './client.ts';
+import { CdpSession } from './cdp.ts';
 import { refusal, translate } from './errors.ts';
 import { chord, driverKey } from './keys.ts';
-import { centreOf, project, ROOT_ID, type DriverElement, type NodeEntry, type Projection } from './nodes.ts';
-import type { ResolvedOptions } from './options.ts';
+import { centreOf, project, projectDom, ROOT_ID, type DriverElement, type NodeEntry, type Projection } from './nodes.ts';
+import type { AttachTarget, ResolvedOptions } from './options.ts';
 import { matchSelector } from './selector.ts';
 
 /** One top-level window as `list_windows` reports it. */
 export interface WindowInfo {
   readonly windowId: number;
+  /** The process that owns the window; set by `list_windows`, not by every caller. */
+  readonly pid: number | undefined;
   readonly title: string;
   readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
   readonly onScreen: boolean;
+  readonly minimized: boolean;
   readonly zIndex: number | undefined;
 }
 
-/** The app the current attempt launched. */
+/** The app the current attempt drives: launched by the engine, or attached to. */
 interface Launched {
   readonly pid: number;
   /** The window the app opened with: the one `options.window` picked. */
   readonly mainWindow: number;
+  /** False for an attached app, which the engine did not start and must not kill. */
+  readonly owned: boolean;
 }
 
 /** One window snapshot with its pixels. */
@@ -82,6 +88,9 @@ export class CuaSurface {
   private attempt: EngineAttemptContext | undefined;
   private screenshots = 0;
   private launched: Launched | undefined;
+  /** The Chromium page channel, once `cdp` is configured and connects. */
+  private cdp: CdpSession | undefined;
+  private cdpTried = false;
   /** The window observations and actions address: the app's front window. */
   private windowId: number | undefined;
   private latest: Projection | undefined;
@@ -90,6 +99,7 @@ export class CuaSurface {
     readonly options: ResolvedOptions,
     private readonly factory: ClientFactory,
     private readonly platform: NodeJS.Platform = process.platform,
+    private readonly connectCdp: (port: number, page: string | RegExp | undefined, signal: AbortSignal | undefined) => Promise<CdpSession> = CdpSession.connect,
   ) {}
 
   // ---- lifecycle -------------------------------------------------------
@@ -125,6 +135,8 @@ export class CuaSurface {
 
   async dispose(context: EngineCleanupContext): Promise<void> {
     await this.quit(context).catch(() => undefined);
+    this.cdp?.close();
+    this.cdp = undefined;
     const client = this.client;
     this.client = undefined;
     await client?.shutdown();
@@ -187,6 +199,7 @@ export class CuaSurface {
       return;
     }
     const entry = this.entry(ref);
+    if (entry.token?.startsWith('cdp:') === true) return this.performPage(entry, action, operation);
     switch (action.kind) {
       case 'tap':
       case 'doubleTap':
@@ -303,7 +316,7 @@ export class CuaSurface {
   /** The app's windows, front first, and which one the engine drives. */
   async windows(operation: OperationContext): Promise<{ readonly current: WindowInfo; readonly all: readonly WindowInfo[] }> {
     const { pid, windowId } = await this.target(operation);
-    const all = await this.listWindows(pid, operation);
+    const all = await this.listWindows({ pid }, operation);
     const current = all.find((window) => window.windowId === windowId);
     if (current === undefined) throw invalidState('the app has no window open');
     return { current, all };
@@ -311,8 +324,53 @@ export class CuaSurface {
 
   // ---- internals -------------------------------------------------------
 
+  /** `app.open()` on an attached target: find the running window again, without touching the process. */
+  private async attach(operation: OperationContext): Promise<void> {
+    const attach = this.options.attach;
+    if (attach === undefined) throw invalidState('the target is not attached');
+    const budget: OperationContext = { ...operation, timeoutMs: Math.max(operation.timeoutMs, this.options.launchTimeoutMs) };
+    const deadline = Date.now() + this.options.launchTimeoutMs;
+    for (;;) {
+      const found = await this.findAttachedWindow(attach, budget);
+      if (found !== undefined) {
+        this.launched = { pid: found.pid, mainWindow: found.window.windowId, owned: false };
+        this.windowId = found.window.windowId;
+        this.latest = undefined;
+        this.attempt?.environment({ app: `${describeApp(this.app)} (pid ${String(found.pid)}, attached)` });
+        return;
+      }
+      if (Date.now() >= deadline) {
+        const wanted = this.options.window === undefined ? 'window' : `window matching ${String(this.options.window)}`;
+        const where = attach.pid !== undefined ? `pid ${String(attach.pid)}` : `app ${String(attach.app ?? attachedName(this.app))}`;
+        throw new EngineError('ENGINE_FAILURE', `no running ${wanted} of ${where} to attach to within ${String(this.options.launchTimeoutMs)} ms`, {
+          retryable: false,
+        });
+      }
+      await delay(POLL_MS, operation.signal);
+    }
+  }
+
+  /**
+   * The process and window to attach to: the given pid's window, else the
+   * driver's app-name filter, narrowed by `options.window`. A name lookup
+   * that finds nothing falls back to a title search over every window, so a
+   * title (`window: 'e2e smoke'`) is enough on its own.
+   */
+  private async findAttachedWindow(attach: AttachTarget, operation: OperationContext): Promise<{ pid: number; window: WindowInfo } | undefined> {
+    if (attach.pid !== undefined) {
+      const window = pickWindow(await this.listWindows({ pid: attach.pid }, operation), this.options.window, true);
+      return window === undefined || window.pid === undefined ? undefined : { pid: attach.pid, window };
+    }
+    const name = attach.app ?? attachedName(this.app);
+    const named = name === undefined ? [] : await this.listWindows({ app: name }, operation);
+    const window = pickWindow(named, this.options.window, true) ?? pickWindow(await this.listWindows({}, operation), this.options.window, true);
+    return window === undefined || window.pid === undefined ? undefined : { pid: window.pid, window };
+  }
+
   private async launch(operation: OperationContext): Promise<void> {
+    if (this.options.attach !== undefined) return this.attach(operation);
     const args: Record<string, unknown> = launchTarget(this.app, this.projectRoot);
+    if (this.options.startMinimized) args.start_minimized = true;
     if (this.app.launchArguments !== undefined && this.app.launchArguments.length > 0) args.additional_arguments = [...this.app.launchArguments];
     const budget: OperationContext = { ...operation, timeoutMs: Math.max(operation.timeoutMs, this.options.launchTimeoutMs) };
     const result = await this.call('launch_app', args, budget, true);
@@ -320,16 +378,16 @@ export class CuaSurface {
     if (typeof pid !== 'number') throw new EngineError('ENGINE_FAILURE', `launch_app reported no process: ${result.text.trim()}`, { retryable: false });
     const deadline = Date.now() + this.options.launchTimeoutMs;
     for (;;) {
-      const window = pickWindow(await this.listWindows(pid, budget), this.options.window);
+      const window = pickWindow(await this.listWindows({ pid }, budget), this.options.window);
       if (window !== undefined) {
-        this.launched = { pid, mainWindow: window.windowId };
+        this.launched = { pid, mainWindow: window.windowId, owned: true };
         this.windowId = window.windowId;
         this.latest = undefined;
         this.attempt?.environment({ app: `${describeApp(this.app)} (pid ${String(pid)})` });
         return;
       }
       if (Date.now() >= deadline) {
-        this.launched = { pid, mainWindow: 0 };
+        this.launched = { pid, mainWindow: 0, owned: true };
         throw new EngineError(
           'ENGINE_FAILURE',
           `the app started (pid ${String(pid)}) but showed no ${this.options.window === undefined ? '' : `window matching ${String(this.options.window)} `}within ${String(this.options.launchTimeoutMs)} ms`,
@@ -340,13 +398,13 @@ export class CuaSurface {
     }
   }
 
-  /** Quits the launched app. Idempotent: an app that already exited is fine. */
+  /** Quits the launched app. Idempotent: an app that already exited is fine, and an attached app is left running. */
   private async quit(context: { readonly signal: AbortSignal; readonly timeoutMs: number }): Promise<void> {
     const launched = this.launched;
     this.launched = undefined;
     this.windowId = undefined;
     this.latest = undefined;
-    if (launched === undefined || this.client === undefined) return;
+    if (launched === undefined || !launched.owned || this.client === undefined) return;
     try {
       await this.call('kill_app', { pid: launched.pid }, context, false);
     } catch (cause) {
@@ -363,16 +421,18 @@ export class CuaSurface {
   private async target(operation: OperationContext): Promise<{ pid: number; windowId: number }> {
     const launched = this.launched;
     if (launched === undefined) throw invalidState('the app is not open: call app.open() first');
-    const windows = await this.listWindows(launched.pid, operation);
-    const front = frontmost(windows.filter((window) => window.onScreen));
+    const windows = await this.listWindows({ pid: launched.pid }, operation);
+    // An attached app may show no *visible* window (a hidden shell host); it is
+    // still the window the test named, so fall back to it rather than refusing.
+    const front = frontmost(windows.filter((window) => window.onScreen && sized(window))) ?? (launched.owned ? undefined : frontmost(windows.filter(sized)));
     if (front === undefined) throw invalidState('the app has no visible window: it may have closed or crashed');
     if (front.windowId !== this.windowId) this.latest = undefined;
     this.windowId = front.windowId;
     return { pid: launched.pid, windowId: front.windowId };
   }
 
-  private async listWindows(pid: number, operation: OperationContext): Promise<WindowInfo[]> {
-    const result = await this.call('list_windows', { pid }, operation, false);
+  private async listWindows(filter: { readonly pid?: number; readonly app?: string }, operation: OperationContext): Promise<WindowInfo[]> {
+    const result = await this.call('list_windows', { ...filter }, operation, false);
     const windows = structured(result).windows;
     return Array.isArray(windows) ? windows.flatMap(windowOf) : [];
   }
@@ -390,20 +450,57 @@ export class CuaSurface {
     const size = png === undefined ? undefined : pngSize(png);
     const viewport = size ?? (await this.windowSize(pid, windowId, operation));
     const title = typeof state.window_title === 'string' ? state.window_title : '';
+    const elements = Array.isArray(state.elements) ? (state.elements as DriverElement[]) : [];
+    const appName = typeof state.app_name === 'string' ? state.app_name : '';
+    // A Chromium window shows UI Automation only its chrome (WebView2) or
+    // nothing at all (the provider refuses the webview), so with `cdp` the
+    // page's own tree is the one tests see; an empty page falls back to UIA.
+    if (this.options.cdp !== undefined) {
+      const cdp = await this.page(operation);
+      if (cdp !== undefined) {
+        const nodes = await cdp.snapshot();
+        if (nodes.length > 0) {
+          const projection = projectDom(title, nodes, viewport);
+          this.latest = projection;
+          return { projection, title, appName, viewport, png };
+        }
+      }
+    }
     const projection = project({
       snapshotId: String(state.snapshot_id ?? Date.now()),
       title,
-      elements: Array.isArray(state.elements) ? (state.elements as DriverElement[]) : [],
+      elements,
       markdown: typeof state.tree_markdown === 'string' ? state.tree_markdown : undefined,
       truncated: state.truncated === true || state.elements_complete === false,
       viewport,
     });
     this.latest = projection;
-    return { projection, title, appName: typeof state.app_name === 'string' ? state.app_name : '', viewport, png };
+    return { projection, title, appName, viewport, png };
+  }
+
+  /**
+   * The page channel, connected on first use. A failure is recorded once and
+   * leaves the attempt on UI Automation: `cdp` is an addition, not a
+   * precondition.
+   */
+  private async page(operation: OperationContext): Promise<CdpSession | undefined> {
+    const configured = this.options.cdp;
+    if (configured === undefined) return undefined;
+    if (this.cdp !== undefined) return this.cdp;
+    if (this.cdpTried) return undefined;
+    this.cdpTried = true;
+    try {
+      this.cdp = await this.connectCdp(configured.port, configured.page, operation.signal);
+      this.attempt?.environment({ cdp: `127.0.0.1:${String(configured.port)}` });
+      return this.cdp;
+    } catch (cause) {
+      this.attempt?.environment({ cdp: `unavailable (${cause instanceof Error ? cause.message : String(cause)})` });
+      return undefined;
+    }
   }
 
   private async windowSize(pid: number, windowId: number, operation: OperationContext): Promise<{ width: number; height: number }> {
-    const window = (await this.listWindows(pid, operation)).find((candidate) => candidate.windowId === windowId);
+    const window = (await this.listWindows({ pid }, operation)).find((candidate) => candidate.windowId === windowId);
     return { width: window?.bounds?.width ?? 0, height: window?.bounds?.height ?? 0 };
   }
 
@@ -436,6 +533,51 @@ export class CuaSurface {
     await this.input('hotkey', { element_token: token, keys: ['ctrl', 'a'] }, operation);
     if (value === '') await this.input('press_key', { element_token: token, key: 'delete' }, operation);
     else await this.input('type_text', { element_token: token, text: value }, operation);
+  }
+
+  /**
+   * Acts on one node of the Chromium page over CDP: a real mouse click for
+   * `tap`, the native value setter for `fill`/`clear` (React sees the input
+   * event), focus and keys for the rest.
+   */
+  private async performPage(entry: NodeEntry, action: LocatorAction, operation: OperationContext): Promise<void> {
+    const cdp = this.cdp;
+    if (cdp === undefined) throw invalidState('the page is not connected: cua({ cdp }) could not reach the DevTools endpoint');
+    const index = Number(entry.token?.slice('cdp:'.length));
+    if (!Number.isInteger(index)) throw invalidState(`page node ${String(entry.token)} has no index`);
+    switch (action.kind) {
+      case 'tap':
+      case 'doubleTap':
+      case 'secondaryTap': {
+        const rect = entry.node.rect;
+        if (rect === undefined) throw notActionable('a page control without a rect');
+        await cdp.clickAt(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        this.latest = undefined;
+        return;
+      }
+      case 'focus':
+        if (!(await cdp.focus(index))) throw stalePageNode(entry);
+        return;
+      case 'fill': {
+        if (!(await cdp.setValue(index, action.value))) throw stalePageNode(entry);
+        this.latest = undefined;
+        return;
+      }
+      case 'clear': {
+        if (!(await cdp.setValue(index, ''))) throw stalePageNode(entry);
+        this.latest = undefined;
+        return;
+      }
+      case 'press': {
+        const key = driverKey(action.key);
+        if (!(await cdp.focus(index))) throw stalePageNode(entry);
+        await cdp.pressKey(key.key, MODIFIER_BITS(key.modifiers));
+        this.latest = undefined;
+        return;
+      }
+      default:
+        throw unsupported(`${action.kind} on a Chromium page node`);
+    }
   }
 
   private async drag(from: ViewportPoint, to: ViewportPoint, durationMs: number | undefined, operation: OperationContext): Promise<void> {
@@ -491,11 +633,34 @@ export function launchTarget(app: EngineAppInfo, projectRoot: string): Record<st
   return { name: id };
 }
 
-/** The window to drive at launch: the front visible one, among those whose title matches. */
-function pickWindow(windows: readonly WindowInfo[], wanted: string | RegExp | undefined): WindowInfo | undefined {
-  const visible = windows.filter((window) => window.onScreen && (window.bounds === undefined || (window.bounds.width > 0 && window.bounds.height > 0)));
-  const matching = wanted === undefined ? visible : visible.filter((window) => (typeof wanted === 'string' ? window.title.includes(wanted) : wanted.test(window.title)));
+/**
+ * The window to drive: the front one whose title matches, among the visible
+ * ones, or among every window that has a size when `includeOffscreen` is set
+ * (attaching by pid: the window may be minimized or on a hidden desktop).
+ */
+function pickWindow(windows: readonly WindowInfo[], wanted: string | RegExp | undefined, includeOffscreen = false): WindowInfo | undefined {
+  const usable = windows.filter((window) => sized(window) && (includeOffscreen || window.onScreen || window.minimized));
+  const matching =
+    wanted === undefined ? usable : usable.filter((window) => (typeof wanted === 'string' ? window.title.includes(wanted) : wanted.test(window.title)));
   return frontmost(matching);
+}
+
+/** Whether a window has a non-empty frame, so a window-scoped call can address it. */
+function sized(window: WindowInfo): boolean {
+  return window.bounds === undefined || (window.bounds.width > 0 && window.bounds.height > 0);
+}
+
+/**
+ * The driver's app-name filter for a target's declaration: the packaged app
+ * id without its AUMID, else the executable's file name without the path or
+ * `.exe`.
+ */
+function attachedName(app: EngineAppInfo): string | undefined {
+  const declared = app.bundleId ?? app.appPath;
+  if (declared === undefined) return undefined;
+  const id = declared.includes('!') ? declared.slice(0, declared.indexOf('!')) : declared;
+  const base = id.split(/[\\/]/).pop() ?? id;
+  return base.replace(/\.exe$/i, '') || undefined;
 }
 
 /** The window nearest the front; the first listed when the driver reports no stacking. */
@@ -520,9 +685,11 @@ function windowOf(raw: unknown): WindowInfo[] {
   return [
     {
       windowId: value.window_id,
+      pid: typeof value.pid === 'number' ? value.pid : undefined,
       title: typeof value.title === 'string' ? value.title : '',
       bounds: box,
       onScreen: value.is_on_screen !== false,
+      minimized: value.minimized === true,
       zIndex: typeof value.z_index === 'number' ? value.z_index : undefined,
     },
   ];
@@ -577,6 +744,23 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/** The node's page index no longer resolves: the page re-rendered it away. */
+function stalePageNode(entry: NodeEntry): EngineError {
+  return new EngineError('NODE_STALE', `page node ${String(entry.node.name ?? entry.token)} was replaced; observe again`, { retryable: true });
+}
+
+/** Driver modifier names onto CDP's Input.dispatchKeyEvent modifier bits (Alt 1, Control 2, Meta 4, Shift 8). */
+function MODIFIER_BITS(modifiers: readonly string[]): number {
+  let bits = 0;
+  for (const modifier of modifiers) {
+    if (modifier === 'alt') bits |= 1;
+    else if (modifier === 'ctrl') bits |= 2;
+    else if (modifier === 'win') bits |= 4;
+    else if (modifier === 'shift') bits |= 8;
+  }
+  return bits;
 }
 
 function unsupported(what: string): EngineError {

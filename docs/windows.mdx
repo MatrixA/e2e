@@ -68,8 +68,74 @@ test('a note can be typed and saved', async ({ app, screen, desktop, agent }) =>
 ```
 
 `app.open()` launches the app fresh and waits for its window. The app is
-closed when the test ends. `test` from `@e2e-dev/cua` is e2e's `test` with
-the `desktop` fixture typed.
+closed when the test ends. With [`attach`](#attach-to-a-running-app),
+`app.open()` finds the app that is already running instead and leaves it
+running. `test` from `@e2e-dev/cua` is e2e's `test` with the `desktop`
+fixture typed.
+
+## Attach to a running app
+
+`attach` drives a process that is already up: `app.open()` skips
+`launch_app` entirely, so neither elevation nor a session whose desktop
+cannot start apps blocks the test, and the app keeps running when the test
+ends.
+
+```ts title="e2e.config.ts"
+targets: [
+  { name: 'notepad', engine: cua({ attach: { pid: 4242 } }), app: { bundleId: 'notepad.exe' } },
+  { name: 'smoke', engine: cua({ attach: true, window: 'e2e smoke' }), app: { bundleId: 'powershell.exe' } },
+];
+```
+
+- `attach: true` looks the app up by the name in `app.bundleId`/`app.appPath`
+  (`notepad`, `powershell`), then `window` narrows to one of its windows.
+- `attach: { pid }` takes that process directly: the most precise form, and
+  the one to use when several processes share a name.
+- `attach: { app }` passes an app/process name to Cua Driver's own
+  `list_windows` filter.
+
+A lookup that matches no app falls back to a title search over every
+window, so `window` alone is enough when the title is unique. The test
+cannot `app.restart()` the process it attached to; `app.open()` simply
+re-reads the window.
+
+Attach suits an app that owns its own window (Win32, WPF, WinForms, WinUI in
+the app process, Electron, Tauri). A packaged app whose window belongs to
+`ApplicationFrameHost` is better launched than attached.
+
+## Chromium content over CDP
+
+An Electron or WebView2 window answers UI Automation with the window chrome
+and nothing else: `get_window_state` returns no elements, so `screen` finds no
+controls and `expect(...).toBeVisible()` fails on everything inside the page.
+`cdp` adds a second read path over the app's own DevTools endpoint, which
+Chromium apps expose with `--remote-debugging-port`:
+
+```ts title="e2e.config.ts"
+targets: [
+  {
+    name: 'client',
+    engine: cua({ attach: true, window: '问财', cdp: { port: 9222 } }),
+    app: { bundleId: 'lumi.exe' },
+  },
+];
+```
+
+With `cdp` set, an observation reads the page instead of UI Automation (for
+these apps UIA reports the chrome, or nothing): every visible control (buttons, links, inputs, textareas, selects,
+`[role]`, `[contenteditable]`, `[data-testid]`) becomes a node with its role,
+accessible name, `testId`, value, checked and disabled state, and rect in the
+window screenshot's pixels. Page nodes answer `tap` (a real mouse click at the
+rect centre), `fill`/`clear` (the native value setter plus an `input` event, so
+React and Vue see it), `focus`, and `press`. A node the page re-rendered away
+reports `NODE_STALE`; observe again.
+
+The app has to start with the port already on: for Lumi the bridge takes it in
+the setup manifest's `runtime_options.args`
+(`["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222"]`).
+`cdp` binds to loopback only and never starts or restarts the app. A port that
+does not answer is recorded in the attempt environment and leaves the test on
+UI Automation.
 
 ## What the engine sees
 
@@ -116,6 +182,9 @@ await desktop.locator('type=Edit name~="file name"').fill('hello.txt');
 | `delivery` | `'foreground'` | `'foreground'` briefly brings the window forward for input and gives focus back after. `'background'` never takes focus; controls that drop background input, such as Chromium content, fail with `NOT_ACTIONABLE` |
 | `maxElements` | `1000` | Most UI Automation rows one observation reads; a larger tree is reported as truncated |
 | `launchTimeoutMs` | `30000` | How long `app.open()` waits for the window |
+| `startMinimized` | `false` | Launch through Cua Driver's `start_minimized` instead of the standard-user shell launch helper, which an elevated host cannot start |
+| `attach` | off | Drive an app that is already running instead of launching it: `true`, `{ pid }`, or `{ app }`. See [Attach to a running app](#attach-to-a-running-app) |
+| `cdp` | off | `{ port, page }`: read and type into a Chromium page over its DevTools endpoint when UI Automation reports nothing for the window. See [Chromium content over CDP](#chromium-content-over-cdp) |
 
 ## What differs from the web
 

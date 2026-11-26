@@ -52,7 +52,9 @@
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "smoke": "e2e run --config smoke/e2e.config.ts",
-    "smoke:dump": "node smoke/dump.mjs"
+    "smoke:dump": "node smoke/dump.mjs",
+    "smoke:attach": "e2e run --config smoke/attach/e2e.config.ts",
+    "smoke:attach-client": "e2e run --config smoke/attach-client/e2e.config.ts"
   },
   "dependencies": {
     "@trycua/cua-driver": "0.49.9"

@@ -20,6 +20,7 @@
  */
 
 import type { SemanticNode } from 'e2e/engine';
+import type { DomNode } from './cdp.ts';
 
 /** The id of the observation root: the window. Stable across snapshots, as the viewport swipe requires. */
 export const ROOT_ID = 'window';
@@ -35,7 +36,10 @@ export interface DriverElement {
   readonly selected?: boolean;
   readonly actions?: readonly string[];
   readonly parent_index?: number;
+  /** The element's rect in desktop coordinates. */
   readonly frame?: { readonly x: number; readonly y: number; readonly w: number; readonly h: number };
+  /** The same rect in the window screenshot's pixels, when the driver reports it (Windows does). */
+  readonly screenshot_frame?: { readonly x: number; readonly y: number; readonly w: number; readonly h: number };
 }
 
 /** What `get_window_state` returned, as the engine reads it. */
@@ -223,6 +227,42 @@ export function project(snapshot: WindowSnapshot): Projection {
   return { root, entries, truncated: snapshot.truncated };
 }
 
+/**
+ * The tree for a Chromium page read over CDP, in the same shape as the UI
+ * Automation one: a flat list of the page's visible controls under the window,
+ * each addressed by its position in the page snapshot.
+ */
+export function projectDom(title: string, nodes: readonly DomNode[], viewport: { readonly width: number; readonly height: number }): Projection {
+  const entries = new Map<string, NodeEntry>();
+  const children = nodes.map((node) => {
+    const id = `cdp:${String(node.index)}`;
+    const states: Record<string, boolean> = {};
+    if (node.disabled) states.disabled = true;
+    if (node.checked !== undefined) states.checked = node.checked;
+    if (node.rect.width <= 0 || node.rect.height <= 0) states.hidden = true;
+    const semantic: SemanticNode = {
+      ref: { id, revision: '' },
+      role: node.role,
+      ...(node.name === '' ? {} : { name: node.name }),
+      ...(node.value === undefined ? {} : { value: node.value }),
+      ...(node.testId === undefined ? {} : { testId: node.testId }),
+      ...(Object.keys(states).length === 0 ? {} : { states }),
+      rect: { ...node.rect },
+      attributes: { source: 'cdp' },
+    };
+    entries.set(id, { node: semantic, token: id, controlType: node.role, actions: node.role === 'textbox' ? ['click', 'value'] : ['click'] });
+    return semantic;
+  });
+  const root: SemanticNode = {
+    ref: { id: ROOT_ID, revision: '' },
+    role: 'window',
+    ...(title === '' ? {} : { name: title }),
+    rect: { x: 0, y: 0, width: viewport.width, height: viewport.height },
+    ...(children.length === 0 ? {} : { children }),
+  };
+  return { root, entries, truncated: nodes.length >= 400 };
+}
+
 /** The tree from the markdown's nesting; elements the markdown left out hang off their parent row. */
 function fromMarkdown(snapshot: WindowSnapshot, rows: readonly MarkdownRow[], byIndex: ReadonlyMap<number, DriverElement>): Built[] {
   const top: Built[] = [];
@@ -280,7 +320,11 @@ function fromElement(snapshot: WindowSnapshot, element: DriverElement, row: Mark
     if (CHECKABLE.has(role) || (role === 'button' && element.actions?.includes('toggle') === true)) states.checked = element.selected;
     else if (SELECTABLE.has(role)) states.selected = element.selected;
   }
-  const rect = element.frame === undefined ? undefined : { x: element.frame.x, y: element.frame.y, width: element.frame.w, height: element.frame.h };
+  // `frame` is in desktop coordinates; `screenshot_frame` is the same rect in
+  // the window screenshot's pixels, which is the space the contract, the
+  // viewport, and window-scoped pointer input all use.
+  const box = element.screenshot_frame ?? element.frame;
+  const rect = box === undefined ? undefined : { x: box.x, y: box.y, width: box.w, height: box.h };
   if (rect !== undefined && isHidden(rect, snapshot.viewport)) states.hidden = true;
   const id = element.element_token ?? `${snapshot.snapshotId}:${element.element_index}`;
   return {
